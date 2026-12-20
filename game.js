@@ -61,7 +61,7 @@
       const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return null;
       ac = new AC();
       comp = ac.createDynamicsCompressor(); comp.connect(ac.destination);
-      master = ac.createGain(); master.gain.value = 0.7; master.connect(comp);
+      master = ac.createGain(); master.gain.value = 0.9; master.connect(comp);
       noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
       const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
     }
@@ -253,17 +253,17 @@
   // ---------- Vuốt tay (app.js gọi qua lớp chặn) ----------
   let lastPt = null;
   window.FruitGame = {
-    start(x, y) { stroke++; lastPt = { x, y }; trail.push({ x, y, t: 0.3, s: stroke }); idle = 0; autoBlade = null; unlockAudio(); },
+    start(x, y) { hitVehicles(x - 1, y, x + 1, y); stroke++; lastPt = { x, y }; trail.push({ x, y, t: 0.3, s: stroke }); idle = 0; autoBlade = null; unlockAudio(); },
     move(x, y) {
       if (!lastPt) { lastPt = { x, y }; return; }
       const d = Math.hypot(x - lastPt.x, y - lastPt.y);
       if (d < 2) return;
       if (d > 18) sfx.swoosh();
-      cut(lastPt.x, lastPt.y, x, y, false);
+      cut(lastPt.x, lastPt.y, x, y, false); hitVehicles(lastPt.x, lastPt.y, x, y);
       trail.push({ x, y, t: 0.3, s: stroke }); lastPt = { x, y }; idle = 0;
     },
     end() { lastPt = null; },
-    _debug: { items, launch: (k, x) => launch(k, x, 0) }
+    get _debug() { return { items, launch: (k, x) => launch(k, x, 0), vehicles, spawnVehicle: () => spawnVehicle() }; }
   };
 
   // ---------- Chém tự động ----------
@@ -318,6 +318,213 @@
     flush();
   }
 
+  // ---------- Xe cộ chạy qua màn hình (ô tô, xe buýt, cứu thương, cứu hoả, máy cày, tàu hoả, máy bay, trực thăng) ----------
+  // Emoji xe mặc định quay đầu sang TRÁI; máy bay ✈️ chĩa lên góc phải (-45°).
+  const VEHICLES = [
+    { e: "🚗", kind: "car", ground: true },
+    { e: "🚙", kind: "car", ground: true },
+    { e: "🚌", kind: "bus", ground: true },
+    { e: "🚑", kind: "ambulance", ground: true },
+    { e: "🚒", kind: "fire", ground: true },
+    { e: "🚜", kind: "tractor", ground: true },
+    { e: "🚂", kind: "train", ground: true },
+    { e: "✈️", kind: "plane", ground: false, base: -Math.PI / 4 },
+    { e: "🚁", kind: "heli", ground: false }
+  ];
+  const VEH_FIRST = 6, VEH_MIN = 10, VEH_MAX = 20; // giây: lần đầu, khoảng cách ngẫu nhiên giữa các xe
+  const vehicles = [], vSprites = new Map();
+  let vehT = VEH_FIRST, vehBus = null;
+
+  function vSprite(e) {
+    const key = e + "|" + R; let s = vSprites.get(key); if (s) return s;
+    const size = Math.ceil(R * 3.4), c = document.createElement("canvas");
+    c.width = c.height = Math.ceil(size * DPR);
+    const g = c.getContext("2d"); g.scale(DPR, DPR);
+    g.font = `${R * 2.3}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
+    g.textAlign = "center"; g.textBaseline = "middle";
+    g.shadowColor = "rgba(0,0,0,.45)"; g.shadowBlur = R * 0.25; g.shadowOffsetY = R * 0.1;
+    g.fillText(e, size / 2, size / 2);
+    g.shadowColor = "rgba(255,255,255,.95)"; g.shadowBlur = R * 0.14; g.shadowOffsetY = 0; g.fillText(e, size / 2, size / 2);
+    s = { c, size }; vSprites.set(key, s); return s;
+  }
+
+  // Đường âm riêng cho xe, to hơn tiếng chém.
+  function vbus() {
+    const a = audio(); if (!a) return null;
+    if (!vehBus) { vehBus = a.createGain(); vehBus.gain.value = 1.6; vehBus.connect(comp); }
+    return vehBus;
+  }
+  function vOut(a, v) { // mỗi xe có 1 nút âm lượng + cân bằng trái/phải theo vị trí
+    const g = a.createGain(); g.gain.value = 0.0001;
+    let out = g;
+    if (a.createStereoPanner) { const p = a.createStereoPanner(); g.connect(p); p.connect(vbus()); v.pan = p; }
+    else g.connect(vbus());
+    v.vol = g; return out;
+  }
+  function osc(a, type, f, dest, t0) { const o = a.createOscillator(); o.type = type; o.frequency.value = f; if (dest) o.connect(dest); o.start(t0); return o; }
+  function nsrc(a, dest, t0) { const s = a.createBufferSource(); s.buffer = noiseBuf; s.loop = true; s.connect(dest); s.start(t0, Math.random()); return s; }
+  function filt(a, type, f, q, dest) { const fl = a.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q || 1; fl.connect(dest); return fl; }
+
+  // Tiếng động cơ chạy liên tục khi xe trên màn hình
+  function startEngine(v) {
+    play(a => {
+      if (v.done) return;
+      const t = a.currentTime, out = vOut(a, v), nodes = v.nodes = [];
+      const lfoTo = (param, rate, depth, type = "sine") => { const l = osc(a, type, rate, null, t); const d = a.createGain(); d.gain.value = depth; l.connect(d); d.connect(param); nodes.push(l); };
+      if (v.kind === "car" || v.kind === "bus") {
+        const lp = filt(a, "lowpass", v.kind === "bus" ? 300 : 420, 2, out);
+        const eg = a.createGain(); eg.gain.value = 0.5; eg.connect(lp);
+        const o = osc(a, "sawtooth", v.kind === "bus" ? 42 : 58, eg, t); nodes.push(o);
+        lfoTo(o.frequency, 0.7, 6);
+        nodes.push(nsrc(a, filt(a, "bandpass", 200, 1, (() => { const g = a.createGain(); g.gain.value = 0.25; g.connect(out); return g; })()), t));
+      } else if (v.kind === "tractor") { // tiếng "pạch pạch pạch" của máy cày
+        const lp = filt(a, "lowpass", 380, 3, out);
+        const am = a.createGain(); am.gain.value = 0.35; am.connect(lp);
+        nodes.push(osc(a, "square", 38, am, t));
+        lfoTo(am.gain, 9, 0.35, "square");
+      } else if (v.kind === "ambulance" || v.kind === "fire") { // còi hụ
+        const g = a.createGain(); g.gain.value = 0.45; g.connect(out);
+        const o = osc(a, v.kind === "fire" ? "sawtooth" : "square", 760, filt(a, "lowpass", 2200, 1, g), t); nodes.push(o);
+        if (v.kind === "fire") lfoTo(o.frequency, 0.45, 330, "triangle"); // hú lên xuống
+        else lfoTo(o.frequency, 1.4, 150, "square");                       // "tò te tò te"
+        const lp = filt(a, "lowpass", 400, 2, out); const eg = a.createGain(); eg.gain.value = 0.3; eg.connect(lp);
+        nodes.push(osc(a, "sawtooth", 50, eg, t));
+      } else if (v.kind === "train") { // xình xịch
+        const bp = filt(a, "bandpass", 900, 1.2, out);
+        const am = a.createGain(); am.gain.value = 0.45; am.connect(bp);
+        nodes.push(nsrc(a, am, t));
+        lfoTo(am.gain, 4, 0.45, "sawtooth");
+        const lp = filt(a, "lowpass", 160, 2, out); const rg = a.createGain(); rg.gain.value = 0.4; rg.connect(lp);
+        nodes.push(osc(a, "square", 30, rg, t)); lfoTo(rg.gain, 8, 0.25, "square");
+      } else if (v.kind === "plane") { // phản lực ù ù
+        const lp = filt(a, "lowpass", 900, 0.7, out); const g1 = a.createGain(); g1.gain.value = 0.9; g1.connect(lp);
+        nodes.push(nsrc(a, g1, t));
+        const hp = filt(a, "bandpass", 3500, 2, out); const g2 = a.createGain(); g2.gain.value = 0.18; g2.connect(hp);
+        nodes.push(nsrc(a, g2, t));
+        const g3 = a.createGain(); g3.gain.value = 0.3; g3.connect(out); nodes.push(osc(a, "sine", 75, g3, t));
+        v.planeFilter = lp;
+      } else if (v.kind === "heli") { // phành phạch
+        const bp = filt(a, "lowpass", 500, 1, out);
+        const am = a.createGain(); am.gain.value = 0.6; am.connect(bp);
+        nodes.push(nsrc(a, am, t)); lfoTo(am.gain, 13, 0.6, "square");
+      }
+    });
+  }
+  function stopEngine(v) {
+    v.done = true;
+    if (!v.vol || !ac) return;
+    const t = ac.currentTime;
+    v.vol.gain.cancelScheduledValues(t); v.vol.gain.setTargetAtTime(0.0001, t, 0.15);
+    (v.nodes || []).forEach(n => { try { n.stop(t + 0.8); } catch (_) {} });
+  }
+
+  // Còi đặc trưng của từng loại xe
+  function honk(v) {
+    play(a => {
+      const t = a.currentTime, out = a.createGain(); out.gain.value = 1;
+      if (v.pan && a.createStereoPanner) { const p = a.createStereoPanner(); p.pan.value = v.pan.pan.value; out.connect(p); p.connect(vbus()); } else out.connect(vbus());
+      const beep = (freqs, start, dur, type = "square", vol = 0.5, cut = 2500) => {
+        const g = a.createGain(), lp = filt(a, "lowpass", cut, 1, out); g.connect(lp);
+        g.gain.setValueAtTime(0.0001, t + start); g.gain.exponentialRampToValueAtTime(vol, t + start + 0.02);
+        g.gain.setValueAtTime(vol, t + start + dur - 0.04); g.gain.exponentialRampToValueAtTime(0.0001, t + start + dur);
+        freqs.forEach(f => { const o = osc(a, type, f, g, t + start); o.stop(t + start + dur + 0.05); });
+      };
+      const whistle = (freqs, start, dur) => {
+        const g = a.createGain(); g.connect(out);
+        g.gain.setValueAtTime(0.0001, t + start); g.gain.exponentialRampToValueAtTime(0.45, t + start + 0.08);
+        g.gain.setValueAtTime(0.45, t + start + dur - 0.15); g.gain.exponentialRampToValueAtTime(0.0001, t + start + dur);
+        freqs.forEach(f => { const o = osc(a, "sine", f, g, t + start); const l = osc(a, "sine", 6, null, t + start); const d = a.createGain(); d.gain.value = f * 0.012; l.connect(d); d.connect(o.frequency); o.stop(t + start + dur + 0.05); l.stop(t + start + dur + 0.05); });
+        const n = nsrc(a, filt(a, "bandpass", freqs[0] * 2, 3, (() => { const h = a.createGain(); h.gain.value = 0.08; h.connect(g); return h; })()), t + start); n.stop(t + start + dur);
+      };
+      switch (v.kind) {
+        case "car": beep([392, 494], 0, 0.18); beep([392, 494], 0.26, 0.4); break;                   // bíp bíp
+        case "bus": beep([233, 294, 349], 0, 0.7, "sawtooth", 0.45, 1500); break;                    // bừ...ừ
+        case "tractor": beep([196, 247], 0, 0.3, "square", 0.5, 1200); beep([196, 247], 0.4, 0.55, "square", 0.5, 1200); break;
+        case "ambulance": case "fire": beep([523, 659], 0, 0.15); beep([523, 659], 0.2, 0.15); beep([523, 659], 0.4, 0.35); break;
+        case "train": whistle([587, 740, 880], 0, 0.9); whistle([587, 740, 880], 1.05, 1.4); break; // tu...tuuu
+        case "plane": whistle([330, 415], 0, 1.2); break;
+        case "heli": beep([880], 0, 0.12, "sine", 0.35); beep([880], 0.2, 0.12, "sine", 0.35); break;
+      }
+    });
+  }
+
+  function honkNow(v) {
+    honk(v); v.bump = 0.3;
+    pops.push({ x: v.x, y: v.y - R * 1.4, t: 0.9, max: 0.9, txt: v.kind === "train" ? "Tu tuuu!" : (v.kind === "ambulance" || v.kind === "fire") ? "Tò te!" : v.kind === "plane" ? "Ù ù!" : "Bíp bíp!", big: 0.55 });
+  }
+
+  function spawnVehicle() {
+    const d = VEHICLES[Math.floor(Math.random() * VEHICLES.length)];
+    const v = { ...d, t: 0, honks: [] };
+    const fromLeft = Math.random() < 0.5;
+    let ang;
+    if (d.ground) ang = (fromLeft ? 0 : Math.PI) + (Math.random() - 0.5) * 0.5;   // ngang, hơi dốc
+    else ang = Math.random() * Math.PI * 2;                                       // bay mọi hướng
+    // điểm xuất phát ngoài mép màn hình, đi xuyên qua một điểm ngẫu nhiên giữa màn hình
+    const cx = W * (0.25 + Math.random() * 0.5), cy = H * (d.ground ? 0.35 + Math.random() * 0.45 : 0.2 + Math.random() * 0.6);
+    const dist = Math.hypot(W, H) * 0.65 + R * 3;
+    v.x = cx - Math.cos(ang) * dist; v.y = cy - Math.sin(ang) * dist;
+    const speed = Math.hypot(W, H) / (d.kind === "plane" ? 3.5 : d.kind === "tractor" ? 8 : 5.5);
+    v.vx = Math.cos(ang) * speed; v.vy = Math.sin(ang) * speed; v.ang = ang; v.life = (dist * 2) / speed;
+    // tàu hoả kéo thêm toa
+    if (d.kind === "train") v.cars = 3;
+    // còi 1–2 lần khi đang ở trong màn hình
+    const n = 1 + (Math.random() < 0.6 ? 1 : 0);
+    for (let i = 0; i < n; i++) v.honks.push(v.life * (0.3 + 0.35 * i + Math.random() * 0.1));
+    vehicles.push(v); startEngine(v);
+  }
+
+  function updateVehicles(dt, now) {
+    vehT -= dt;
+    if (vehT <= 0) { spawnVehicle(); vehT = VEH_MIN + Math.random() * (VEH_MAX - VEH_MIN); }
+    for (let i = vehicles.length - 1; i >= 0; i--) {
+      const v = vehicles[i];
+      v.t += dt; v.x += v.vx * dt; v.y += v.vy * dt;
+      if (v.t >= v.life) { stopEngine(v); vehicles.splice(i, 1); continue; }
+      while (v.honks.length && v.t >= v.honks[0]) { v.honks.shift(); honkNow(v); }
+      // âm lượng to dần khi vào màn hình, nhỏ dần khi ra; trái/phải theo vị trí
+      if (v.vol && ac) {
+        const inside = Math.max(0, 1 - Math.max(0, Math.abs(v.x - W / 2) - W / 2) / (W * 0.4)) * Math.max(0, 1 - Math.max(0, Math.abs(v.y - H / 2) - H / 2) / (H * 0.5));
+        v.vol.gain.setTargetAtTime(Math.max(0.0001, 0.9 * inside), ac.currentTime, 0.1);
+        if (v.pan) v.pan.pan.setTargetAtTime(Math.max(-1, Math.min(1, (v.x / W) * 2 - 1)), ac.currentTime, 0.1);
+        if (v.planeFilter) v.planeFilter.frequency.setTargetAtTime(500 + 1200 * inside, ac.currentTime, 0.2);
+      }
+      drawVehicle(v, now);
+    }
+  }
+
+  function drawVehicle(v, now) {
+    const flip = Math.cos(v.ang) > 0; // đi sang phải thì lật hình
+    const bob = v.ground ? Math.sin(now / 90) * R * 0.04 : Math.sin(now / 300) * R * 0.1;
+    const bump = v.bump > 0 ? (v.bump -= 1 / 60, Math.sin(v.bump * 40) * R * 0.08) : 0;
+    const one = (e, x, y) => {
+      const s = vSprite(e);
+      ctx.save(); ctx.translate(x, y + bob + bump);
+      if (v.base !== undefined) ctx.rotate(v.ang - v.base);         // máy bay quay mũi theo hướng bay
+      else if (!v.ground) { if (flip) ctx.scale(-1, 1); }                  // trực thăng: chỉ quay trái/phải
+      else { if (flip) ctx.scale(-1, 1); ctx.rotate(flip ? -v.ang : v.ang - Math.PI); } // xe: nghiêng theo dốc
+      ctx.drawImage(s.c, -s.size / 2, -s.size / 2, s.size, s.size); ctx.restore();
+    };
+    const gap = R * 2.1, bx = -Math.cos(v.ang) * gap, by = -Math.sin(v.ang) * gap;
+    for (let k = v.cars || 0; k >= 1; k--) one("🚃", v.x + bx * k, v.y + by * k);
+    one(v.e, v.x, v.y);
+    // khói / bụi phía sau
+    if (Math.random() < 0.5) {
+      const tx = v.x - Math.cos(v.ang) * R * (1.1 + (v.cars || 0) * 2.1), ty = v.y - Math.sin(v.ang) * R * (1.1 + (v.cars || 0) * 2.1) + (v.ground ? R * 0.5 : 0);
+      if (v.kind === "train") smokes.push({ x: v.x + Math.cos(v.ang) * R * 0.3, y: v.y - R * 1.0, vx: -v.vx * 0.1, vy: -60, r: R * 0.25, life: 1.2, max: 1.2, light: true });
+      else if (v.ground) smokes.push({ x: tx, y: ty, vx: -v.vx * 0.05, vy: -20, r: R * 0.15, life: 0.8, max: 0.8, light: true });
+      else if (v.kind === "plane") smokes.push({ x: tx, y: ty, vx: 0, vy: 0, r: R * 0.12, life: 1.4, max: 1.4, light: true, white: true });
+    }
+  }
+
+  // Chạm/vuốt trúng xe thì xe bấm còi
+  function hitVehicles(ax, ay, bx, by) {
+    for (const v of vehicles) {
+      if ((v.hitCd || 0) > performance.now()) continue;
+      if (segDist(v.x, v.y, ax, ay, bx, by) < R * 1.2) { v.hitCd = performance.now() + 900; honkNow(v); }
+    }
+  }
+
   // ---------- Vòng lặp ----------
   function frame(now) {
     let dt = Math.min(0.05, (now - last) / 1000); last = now;
@@ -345,9 +552,10 @@
     for (let i = smokes.length - 1; i >= 0; i--) { // khói
       const s = smokes[i]; s.life -= dt; s.x += s.vx * dt; s.y += s.vy * dt; s.vx *= 0.97; s.vy = s.vy * 0.97 - 20 * dt; s.r += R * 0.6 * dt;
       if (s.life <= 0) { smokes.splice(i, 1); continue; }
-      ctx.globalAlpha = 0.45 * s.life / s.max; ctx.fillStyle = "#3a3a3a"; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = (s.light ? 0.3 : 0.45) * s.life / s.max; ctx.fillStyle = s.white ? "#ffffff" : s.light ? "#d8d8d8" : "#3a3a3a"; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
     }
     ctx.globalAlpha = 1;
+    updateVehicles(realDt, now);
 
     for (let i = items.length - 1; i >= 0; i--) {
       const f = items[i];
